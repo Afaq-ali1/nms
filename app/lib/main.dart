@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
@@ -44,6 +45,9 @@ Color statusColor(String? s) {
       return Colors.grey;
   }
 }
+
+String hms(DateTime t) =>
+    '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}:${t.second.toString().padLeft(2, '0')}';
 
 String dbm(dynamic v) => v == null ? '—' : (v as num).toStringAsFixed(2);
 
@@ -280,8 +284,7 @@ class _PopsScreenState extends State<PopsScreen> with Loader<PopsScreen> {
   Widget build(BuildContext context) {
     final q = _q.toLowerCase();
     final pops = _pops
-        .where((p) =>
-            '${p['code']} ${p['name']}'.toLowerCase().contains(q))
+        .where((p) => '${p['code']} ${p['name']}'.toLowerCase().contains(q))
         .toList();
     return Scaffold(
       appBar: AppBar(
@@ -341,7 +344,8 @@ class DevicesScreen extends StatefulWidget {
   State<DevicesScreen> createState() => _DevicesScreenState();
 }
 
-class _DevicesScreenState extends State<DevicesScreen> with Loader<DevicesScreen> {
+class _DevicesScreenState extends State<DevicesScreen>
+    with Loader<DevicesScreen> {
   List<dynamic> _devices = [];
 
   @override
@@ -405,28 +409,67 @@ class _OpticsScreenState extends State<OpticsScreen> with Loader<OpticsScreen> {
   String _q = '';
   String? _statusFilter; // null = all
   Timer? _timer;
+  Timer? _liveTimer;
+  bool _live = false;
+  bool _liveBusy = false;
 
   @override
   void initState() {
     super.initState();
     _load();
     // LibreNMS polls every 5 min; re-check every minute while the screen is open.
-    _timer = Timer.periodic(
-        const Duration(seconds: 60), (_) => _load(refresh: true, silent: true));
+    _timer = Timer.periodic(const Duration(seconds: 60), (_) {
+      if (!_live) _load(refresh: true, silent: true);
+    });
   }
 
   @override
   void dispose() {
     _timer?.cancel();
+    _liveTimer?.cancel();
     super.dispose();
   }
 
   Future<void> _load({bool refresh = false, bool silent = false}) => run(
       () async => _data = await Api.instance.get(
-              '/api/devices/${widget.deviceId}/optics',
-              refresh ? {'refresh': 'true'} : null)
-          as Map<String, dynamic>,
+          '/api/devices/${widget.deviceId}/optics',
+          refresh ? {'refresh': 'true'} : null) as Map<String, dynamic>,
       silent: silent);
+
+  /// LIVE: read every optic straight from the switch every 5 s (not LibreNMS's 5-min poll).
+  void _toggleLive() {
+    setState(() => _live = !_live);
+    _liveTimer?.cancel();
+    if (_live) {
+      _liveTick();
+      _liveTimer =
+          Timer.periodic(const Duration(seconds: 5), (_) => _liveTick());
+    } else {
+      _load(refresh: true, silent: true);
+    }
+  }
+
+  Future<void> _liveTick() async {
+    if (_liveBusy || !mounted) return;
+    _liveBusy = true;
+    try {
+      final d = await Api.instance.get('/api/devices/${widget.deviceId}/live')
+          as Map<String, dynamic>;
+      if (!mounted) return;
+      setState(() {
+        _data = {...d, 'polled': 'LIVE ${hms(DateTime.now())}'};
+        error = null;
+      });
+    } catch (e) {
+      if (e is ApiException && e.status == 401) {
+        if (mounted) goLogin(context);
+        return;
+      }
+      if (mounted) setState(() => error = 'Live: ${friendlyError(e)}');
+    } finally {
+      _liveBusy = false;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -435,6 +478,12 @@ class _OpticsScreenState extends State<OpticsScreen> with Loader<OpticsScreen> {
       appBar: AppBar(
         title: Text(widget.deviceName, style: mono),
         actions: [
+          IconButton(
+              tooltip:
+                  _live ? 'Stop live' : 'Live (every 5 s, from the switch)',
+              onPressed: _toggleLive,
+              icon: Icon(_live ? Icons.bolt : Icons.bolt_outlined,
+                  color: _live ? Colors.amber : null)),
           IconButton(
               tooltip: 'Refresh',
               onPressed: () => _load(refresh: true),
@@ -492,7 +541,8 @@ class _OpticsScreenState extends State<OpticsScreen> with Loader<OpticsScreen> {
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
         child: Row(children: [
           Expanded(
-              child: Text('Polled ${data['polled'] ?? '?'}',
+              child: Text(
+                  '${'${data['polled']}'.startsWith('LIVE') ? '' : 'Polled '}${data['polled'] ?? '?'}',
                   style: Theme.of(context).textTheme.bodySmall)),
           if (loading)
             const SizedBox(
@@ -529,11 +579,14 @@ class _OpticsScreenState extends State<OpticsScreen> with Loader<OpticsScreen> {
     final why = '${p['why'] ?? ''}';
     return ListTile(
       leading: StatusBadge('${p['status']}'),
-      title: Text('${p['if']}',
-          style: mono.copyWith(fontWeight: FontWeight.bold)),
+      title:
+          Text('${p['if']}', style: mono.copyWith(fontWeight: FontWeight.bold)),
       subtitle: Text(
-        [if (desc.isNotEmpty) desc, if (why.isNotEmpty) why, 'link ${p['link']}']
-            .join('\n'),
+        [
+          if (desc.isNotEmpty) desc,
+          if (why.isNotEmpty) why,
+          'link ${p['link']}'
+        ].join('\n'),
         maxLines: 3,
         overflow: TextOverflow.ellipsis,
       ),
@@ -576,27 +629,112 @@ class PortScreen extends StatefulWidget {
   State<PortScreen> createState() => _PortScreenState();
 }
 
-class _PortScreenState extends State<PortScreen> with Loader<PortScreen> {
+class _Sample {
+  final DateTime t;
+  final double v;
+  _Sample(this.t, this.v);
+}
+
+class _PortScreenState extends State<PortScreen>
+    with Loader<PortScreen>, WidgetsBindingObserver {
   late Map<String, dynamic> _p = widget.port;
-  late String? _polled = widget.polled;
+  late final String? _polled = widget.polled;
+  bool _live = true;
+  bool _tickBusy = false;
+  String? _liveError;
+  DateTime? _liveAt;
+  Timer? _timer;
+  final List<_Sample> _history = [];
+  static const _every = Duration(seconds: 2);
 
   @override
   void initState() {
     super.initState();
     loading = false;
+    WidgetsBinding.instance.addObserver(this);
+    _startLive();
   }
 
-  Future<void> _refresh() => run(() async {
-        final d = await Api.instance.get(
-            '/api/devices/${widget.deviceId}/optics',
-            {'refresh': 'true'}) as Map<String, dynamic>;
-        final match = (d['ports'] as List)
-            .cast<Map<String, dynamic>>()
-            .where((x) => x['if'] == _p['if']);
-        if (match.isEmpty) throw ApiException('Port no longer has readings');
-        _p = match.first;
-        _polled = d['polled'] as String?;
-      }, silent: true);
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  // Stop polling the switch while the app is in the background.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (_live) _startLive();
+    } else {
+      _timer?.cancel();
+    }
+  }
+
+  void _startLive() {
+    _timer?.cancel();
+    _tick();
+    _timer = Timer.periodic(_every, (_) => _tick());
+  }
+
+  void _toggleLive() {
+    setState(() => _live = !_live);
+    if (_live) {
+      _startLive();
+    } else {
+      _timer?.cancel();
+    }
+  }
+
+  Future<void> _tick() async {
+    if (_tickBusy || !mounted) return;
+    _tickBusy = true;
+    try {
+      final d = await Api.instance.get(
+              '/api/devices/${widget.deviceId}/live', {'port': '${_p['if']}'})
+          as Map<String, dynamic>;
+      final ports = d['ports'] as List;
+      if (ports.isEmpty) throw ApiException('No readings for this port');
+      final row = ports.first as Map<String, dynamic>;
+      if (!mounted) return;
+      setState(() {
+        _p = row;
+        _liveAt = DateTime.now();
+        _liveError = null;
+        final rx = row['rx'];
+        if (rx is num) {
+          _history.add(_Sample(_liveAt!, rx.toDouble()));
+          if (_history.length > 150) _history.removeAt(0);
+        }
+      });
+    } catch (e) {
+      if (e is ApiException && e.status == 401) {
+        if (mounted) goLogin(context);
+        return;
+      }
+      if (mounted) setState(() => _liveError = friendlyError(e));
+    } finally {
+      _tickBusy = false;
+    }
+  }
+
+  /// e.g. "▲ rising +3.2 dB in 10 s"
+  String _trend() {
+    if (_history.length < 3) return 'collecting…';
+    final last = _history.last;
+    var ref = _history.first;
+    for (final s in _history) {
+      if (last.t.difference(s.t).inSeconds <= 10) {
+        ref = s;
+        break;
+      }
+    }
+    final secs = math.max(1, last.t.difference(ref.t).inSeconds);
+    final d = last.v - ref.v;
+    if (d.abs() < 0.3) return '● steady';
+    return '${d > 0 ? '▲ rising' : '▼ falling'} ${d > 0 ? '+' : ''}${d.toStringAsFixed(1)} dB in $secs s';
+  }
 
   Widget _big(String label, dynamic value, Color color) {
     return Expanded(
@@ -622,6 +760,7 @@ class _PortScreenState extends State<PortScreen> with Loader<PortScreen> {
   Widget build(BuildContext context) {
     final p = _p;
     final status = '${p['status']}';
+    final scheme = Theme.of(context).colorScheme;
     final rxL = (p['rx_limits'] as Map?) ?? {};
     final txL = (p['tx_limits'] as Map?) ?? {};
     final lanes = (p['lanes'] as List?) ?? [];
@@ -643,24 +782,41 @@ class _PortScreenState extends State<PortScreen> with Loader<PortScreen> {
         title: Text('${p['if']}', style: mono),
         actions: [
           IconButton(
-              tooltip: 'Refresh',
-              onPressed: loading ? null : _refresh,
-              icon: const Icon(Icons.refresh)),
+              tooltip: _live ? 'Pause live' : 'Resume live',
+              onPressed: _toggleLive,
+              icon: Icon(_live ? Icons.pause_circle : Icons.play_circle,
+                  color: _live ? Colors.amber : null)),
         ],
       ),
       body: RefreshIndicator(
-        onRefresh: _refresh,
+        onRefresh: _tick,
         child: ListView(
           physics: const AlwaysScrollableScrollPhysics(),
           padding: const EdgeInsets.all(16),
           children: [
-            if (error != null)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Text(error!,
-                    style:
-                        TextStyle(color: Theme.of(context).colorScheme.error)),
+            // LIVE indicator
+            Row(children: [
+              Icon(Icons.circle,
+                  size: 12,
+                  color: !_live
+                      ? Colors.grey
+                      : (_liveError != null ? Colors.red : Colors.green)),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  !_live
+                      ? 'Paused · LibreNMS poll ${_polled ?? '?'}'
+                      : _liveError != null
+                          ? 'LIVE failed: $_liveError'
+                          : _liveAt == null
+                              ? 'LIVE · connecting…'
+                              : 'LIVE · from the switch · ${hms(_liveAt!)}',
+                  style: TextStyle(
+                      color: _live && _liveError != null ? scheme.error : null),
+                ),
               ),
+            ]),
+            const SizedBox(height: 8),
             Row(children: [
               StatusBadge(status),
               const SizedBox(width: 12),
@@ -668,22 +824,39 @@ class _PortScreenState extends State<PortScreen> with Loader<PortScreen> {
                   child: Text('${p['why'] ?? ''}'.isEmpty
                       ? 'Within thresholds'
                       : '${p['why']}')),
-              if (loading)
-                const SizedBox(
-                    height: 16,
-                    width: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2)),
             ]),
             const SizedBox(height: 12),
             Row(children: [
               _big('Rx', p['rx'], statusColor(status)),
-              _big('Tx', p['tx'], Theme.of(context).colorScheme.onSurface),
+              _big('Tx', p['tx'], scheme.onSurface),
             ]),
-            const SizedBox(height: 12),
+            Padding(
+              padding: const EdgeInsets.only(top: 4, bottom: 8),
+              child: Center(
+                  child: Text('Rx ${_trend()}',
+                      style: Theme.of(context).textTheme.titleMedium)),
+            ),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(8, 12, 12, 8),
+                child: SizedBox(
+                  height: 150,
+                  width: double.infinity,
+                  child: CustomPaint(
+                    painter: _ChartPainter(
+                      samples: List.of(_history),
+                      lowWarn: (rxL['low_warn'] as num?)?.toDouble(),
+                      lowAlarm: (rxL['low_alarm'] as num?)?.toDouble(),
+                      color: statusColor(status),
+                      textColor: scheme.onSurface,
+                    ),
+                  ),
+                ),
+              ),
+            ),
             ListTile(
               contentPadding: EdgeInsets.zero,
-              leading: Icon(
-                  p['link'] == 'up' ? Icons.link : Icons.link_off,
+              leading: Icon(p['link'] == 'up' ? Icons.link : Icons.link_off,
                   color: p['link'] == 'up' ? Colors.green : Colors.red),
               title: Text('Link ${p['link']}'),
               subtitle: Text('${widget.deviceName}\n${p['desc'] ?? ''}'),
@@ -694,7 +867,11 @@ class _PortScreenState extends State<PortScreen> with Loader<PortScreen> {
                 style: Theme.of(context).textTheme.titleMedium),
             Table(children: [
               row(['', 'Rx', 'Tx'], header: true),
-              row(['High alarm', dbm(rxL['high_alarm']), dbm(txL['high_alarm'])]),
+              row([
+                'High alarm',
+                dbm(rxL['high_alarm']),
+                dbm(txL['high_alarm'])
+              ]),
               row(['High warn', dbm(rxL['high_warn']), dbm(txL['high_warn'])]),
               row(['Low warn', dbm(rxL['low_warn']), dbm(txL['low_warn'])]),
               row(['Low alarm', dbm(rxL['low_alarm']), dbm(txL['low_alarm'])]),
@@ -709,11 +886,105 @@ class _PortScreenState extends State<PortScreen> with Loader<PortScreen> {
               ]),
             ],
             const SizedBox(height: 16),
-            Text('Polled by LibreNMS at ${_polled ?? '?'} (every 5 min)',
+            Text(
+                _live
+                    ? 'Live: read directly from the switch every 2 s. Pauses when the app is in the background.'
+                    : 'Paused. LibreNMS values update every 5 min.',
                 style: Theme.of(context).textTheme.bodySmall),
           ],
         ),
       ),
     );
   }
+}
+
+/// Rolling Rx graph with the optic's low-warn / low-alarm levels as dashed lines.
+class _ChartPainter extends CustomPainter {
+  final List<_Sample> samples;
+  final double? lowWarn;
+  final double? lowAlarm;
+  final Color color;
+  final Color textColor;
+  _ChartPainter(
+      {required this.samples,
+      required this.lowWarn,
+      required this.lowAlarm,
+      required this.color,
+      required this.textColor});
+
+  void _label(Canvas c, String t, Offset o) {
+    final tp = TextPainter(
+        text: TextSpan(
+            text: t,
+            style: TextStyle(
+                fontSize: 10, color: textColor.withValues(alpha: 0.7))),
+        textDirection: TextDirection.ltr)
+      ..layout();
+    tp.paint(c, o);
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (samples.length < 2) {
+      _label(canvas, 'Collecting live readings…', const Offset(8, 8));
+      return;
+    }
+    var lo = samples.map((s) => s.v).reduce(math.min);
+    var hi = samples.map((s) => s.v).reduce(math.max);
+    for (final t in [lowWarn, lowAlarm]) {
+      if (t != null && t > lo - 12 && t < hi + 12) {
+        lo = math.min(lo, t);
+        hi = math.max(hi, t);
+      }
+    }
+    if (hi - lo < 2) {
+      lo -= 1;
+      hi += 1;
+    }
+    const left = 36.0;
+    final w = size.width - left;
+    final h = size.height - 4;
+    final t0 = samples.first.t.millisecondsSinceEpoch.toDouble();
+    final span = math.max(1.0, samples.last.t.millisecondsSinceEpoch - t0);
+    double x(_Sample s) => left + (s.t.millisecondsSinceEpoch - t0) / span * w;
+    double y(double v) => 2 + (hi - v) / (hi - lo) * h;
+
+    void dashed(double v, Color col) {
+      final paint = Paint()
+        ..color = col
+        ..strokeWidth = 1;
+      final yy = y(v);
+      for (double dx = left; dx < size.width; dx += 10) {
+        canvas.drawLine(
+            Offset(dx, yy), Offset(math.min(dx + 5, size.width), yy), paint);
+      }
+      _label(canvas, v.toStringAsFixed(0), Offset(0, yy - 6));
+    }
+
+    if (lowWarn != null && lowWarn! >= lo && lowWarn! <= hi) {
+      dashed(lowWarn!, Colors.orange);
+    }
+    if (lowAlarm != null && lowAlarm! >= lo && lowAlarm! <= hi) {
+      dashed(lowAlarm!, Colors.red);
+    }
+
+    final path = Path()..moveTo(x(samples.first), y(samples.first.v));
+    for (final s in samples.skip(1)) {
+      path.lineTo(x(s), y(s.v));
+    }
+    canvas.drawPath(
+        path,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.5
+          ..strokeJoin = StrokeJoin.round);
+    canvas.drawCircle(
+        Offset(x(samples.last), y(samples.last.v)), 4, Paint()..color = color);
+    _label(canvas, hi.toStringAsFixed(1), const Offset(0, 0));
+    _label(canvas, lo.toStringAsFixed(1), Offset(0, size.height - 12));
+  }
+
+  @override
+  bool shouldRepaint(covariant _ChartPainter old) => true;
 }

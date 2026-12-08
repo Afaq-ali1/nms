@@ -146,3 +146,21 @@ def pop_devices(code: str, user: str = Depends(current_user)):
 @app.get("/api/devices/{device_id}/optics")
 def device_optics(device_id: int, refresh: bool = False, user: str = Depends(current_user)):
     return librenms(optics.device_optics, device_by_id(device_id), refresh=refresh)
+
+
+@app.get("/api/devices/{device_id}/live")
+def device_live(device_id: int, port: str | None = None, user: str = Depends(current_user)):
+    """LIVE reading straight from the switch (SNMP), not the 5-minute LibreNMS poll.
+
+    port=xe-0/0/4 reads one interface (fast, use it for the live screen);
+    without port, every optic interface on the device.
+    """
+    dev = device_by_id(device_id)
+    try:
+        return optics.live_optics(dev, port)
+    except KeyError as e:
+        raise HTTPException(404, str(e.args[0]))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"Live read failed: {e}")

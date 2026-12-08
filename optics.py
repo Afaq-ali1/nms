@@ -7,10 +7,12 @@ Usage:
   python3 optics.py 15                # one switch by LibreNMS device_id
   python3 optics.py gm                # every switch at POP GM
   python3 optics.py gm --bad          # only ports in warning/alarm
+  python3 optics.py lhe-1505gm-m1 --watch xe-0/0/4   # LIVE, straight from the switch
 
 Settings are read from the environment or from a .env file next to this script:
   LIBRENMS_URL=https://librenms.kkn.com.pk/api/v0
   LIBRENMS_TOKEN=...
+  SNMP_COMMUNITY=...        # read-only community, only needed for LIVE readings
 
 This file is also imported by server.py (the mobile app API).
 No extra packages needed (Python 3 standard library only).
@@ -24,6 +26,8 @@ import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+
+import snmp
 
 
 def _load_env():
@@ -137,7 +141,7 @@ def _fetch_device(did):
         details = list(pool.map(
             lambda s: api(f"/devices/{did}/health/device_dbm/{s['sensor_id']}")["graphs"][0],
             sensors))
-    ports = api(f"/devices/{did}/ports?columns=ifName,ifOperStatus,ifAlias").get("ports", [])
+    ports = api(f"/devices/{did}/ports?columns=ifName,ifIndex,ifOperStatus,ifAlias").get("ports", [])
     return details, ports
 
 
@@ -207,6 +211,104 @@ def device_optics(dev, refresh=False):
     }
 
 
+# ---------------------------------------------------------------- LIVE (direct SNMP)
+
+IF_OPER_STATUS = ".1.3.6.1.2.1.2.2.1.8."   # + ifIndex ; 1 = up, 2 = down
+SNMP_COMMUNITY = os.environ.get("SNMP_COMMUNITY")
+SNMP_PORT = int(os.environ.get("SNMP_PORT", "161"))
+
+
+def _live_map(did):
+    """Which OID holds which reading, per interface. Built from LibreNMS, cached 1 h."""
+    def build():
+        details, ports_raw = _fetch_device(did)
+        index = {p["ifName"]: p for p in ports_raw if p.get("ifName")}
+        ports = {}
+        for s in details:
+            m = DESC_RE.match(s.get("sensor_descr", ""))
+            if not m or not s.get("sensor_oid"):
+                continue
+            p = ports.setdefault(m["ifname"], {"sensors": [],
+                                               "ifindex": index.get(m["ifname"], {}).get("ifIndex"),
+                                               "alias": index.get(m["ifname"], {}).get("ifAlias") or ""})
+            p["sensors"].append({
+                "dir": m["dir"].lower(),
+                "lane": None if m["lane"] is None else int(m["lane"]),
+                "oid": "." + s["sensor_oid"].strip("."),
+                "scale": (s.get("sensor_multiplier") or 1) / (s.get("sensor_divisor") or 1),
+                "sensor": s,
+            })
+        return ports
+    return cached(f"livemap{did}", 3600, build)
+
+
+def live_optics(dev, ifname=None):
+    """Read optic power straight from the switch (SNMP), bypassing LibreNMS's 5-minute poll.
+
+    ifname=None reads every optic port on the device. Same row format as device_optics().
+    """
+    if not SNMP_COMMUNITY:
+        raise RuntimeError("SNMP_COMMUNITY is not set in .env (needed for live readings)")
+    did = dev["device_id"]
+    pmap = _live_map(did)
+    if ifname is not None:
+        if ifname not in pmap:
+            raise KeyError(f"No optic readings for {ifname}")
+        pmap = {ifname: pmap[ifname]}
+
+    oids = []
+    for name, p in pmap.items():
+        oids += [s["oid"] for s in p["sensors"]]
+        if p["ifindex"] is not None:
+            oids.append(IF_OPER_STATUS + str(p["ifindex"]))
+    host = dev.get("ip") or dev.get("hostname")
+    raw = snmp.get(host, SNMP_COMMUNITY, oids, port=SNMP_PORT, timeout=1.5, retries=1)
+
+    rows = []
+    for name, p in pmap.items():
+        vals = {}
+        for s in p["sensors"]:
+            r = raw.get(s["oid"])
+            vals[(s["dir"], s["lane"])] = None if r is None else round(r * s["scale"], 2)
+        lanes = sorted({k[1] for k in vals if k[1] is not None})
+
+        def pick(direction):
+            v = vals.get((direction, None))
+            if v is None:   # per-lane only optics: use the worst lane
+                cand = [vals[(direction, l)] for l in lanes if vals.get((direction, l)) is not None]
+                v = min(cand) if cand else None
+            return v
+
+        rx, tx = pick("rx"), pick("tx")
+        def sensor_for(direction):   # prefer the overall sensor, else a lane sensor
+            c = sorted((x for x in p["sensors"] if x["dir"] == direction),
+                       key=lambda x: x["lane"] is not None)
+            return c[0]["sensor"] if c else None
+
+        srx, stx = sensor_for("rx"), sensor_for("tx")
+        checks = [check(dict(sx, sensor_current=v))
+                  for sx, v in ((srx, rx), (stx, tx)) if sx]
+        limit_rx, limit_tx = limits(srx), limits(stx)
+        sev, why = max(checks, default=(-1, "no sensors"), key=lambda c: c[0])
+        st = raw.get(IF_OPER_STATUS + str(p["ifindex"])) if p["ifindex"] is not None else None
+        rows.append({
+            "if": name, "sev": sev, "status": SEVERITY[sev], "why": why,
+            "rx": rx, "tx": tx, "rx_limits": limit_rx, "tx_limits": limit_tx,
+            "link": {1: "up", 2: "down"}.get(st, "?"), "desc": p["alias"],
+            "lanes": ([{"lane": l, "rx": vals.get(("rx", l)), "tx": vals.get(("tx", l))}
+                       for l in lanes] if len(lanes) > 1 else []),
+        })
+    rows.sort(key=lambda r: (-r["sev"], natural(r["if"])))
+    counts = {k: 0 for k in ("ALARM", "WARN", "OK", "N/A")}
+    for r in rows:
+        counts[r["status"]] += 1
+    return {
+        "device": {"id": did, "name": dev.get("sysName"), "location": dev.get("location"),
+                   "pop": pop_of(dev.get("sysName"))},
+        "ts": time.time(), "source": "snmp", "counts": counts, "ports": rows,
+    }
+
+
 # ---------------------------------------------------------------- CLI
 
 def _fmt(v):
@@ -233,7 +335,34 @@ def print_device(dev, only_bad=False):
             print("  " + " " * 21 + "lanes Rx: " + ", ".join(vals))
 
 
+def watch(dev, ifname, every=2.0):
+    """python optics.py lhe-1505gm-m1 --watch xe-0/0/4   (Ctrl+C to stop)"""
+    print(f"LIVE {dev['sysName']} {ifname}  (direct SNMP, every {every:.0f}s, Ctrl+C to stop)")
+    try:
+        while True:
+            t0 = time.time()
+            try:
+                r = live_optics(dev, ifname)["ports"][0]
+                print(f"{time.strftime('%H:%M:%S')}  {r['status']:<5} Rx {_fmt(r['rx'])}  "
+                      f"Tx {_fmt(r['tx'])}  link {r['link']}  {r['why']}")
+            except Exception as e:
+                print(f"{time.strftime('%H:%M:%S')}  error: {e}")
+            time.sleep(max(0.0, every - (time.time() - t0)))
+    except KeyboardInterrupt:
+        pass
+
+
 def main():
+    if "--watch" in sys.argv:
+        i = sys.argv.index("--watch")
+        if i + 1 >= len(sys.argv) or len(sys.argv) < 4:
+            sys.exit("usage: python optics.py <switch> --watch <port>")
+        port = sys.argv[i + 1]
+        rest = [a for a in sys.argv[1:] if a not in ("--watch", port)]
+        devs = find_devices(rest[0]) if rest else []
+        if not devs:
+            sys.exit("No matching device")
+        return watch(devs[0], port)
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     if not args:
         sys.exit(__doc__)

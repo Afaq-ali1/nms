@@ -19,6 +19,7 @@ LIBRENMS_URL=https://librenms.kkn.com.pk/api/v0
 LIBRENMS_TOKEN=<new token>
 APP_SECRET=<long random string>     # python3 -c "import secrets;print(secrets.token_hex(32))"
 APP_TOKEN_HOURS=12
+SNMP_COMMUNITY=<read-only SNMP community of the switches>   # needed for LIVE
 ```
 
 Create logins:
@@ -87,3 +88,15 @@ Share it with the team. On Android, they allow "Install unknown apps" for that o
 5. The port screen auto-refreshes every 60 s; pull down to refresh by hand.
 
 LibreNMS updates its readings every 5 minutes.
+
+## LIVE mode (new)
+
+LibreNMS only polls every 5 minutes, so the app reads the optics **straight from the switch** (SNMP GET) when live:
+
+- **Port screen**: LIVE is on by default. Refreshes every 2 s, shows Rx/Tx, link state, a trend ("rising +3.2 dB in 10 s") and a rolling graph with the low-warn / low-alarm lines. Pauses when the app goes to the background.
+- **Switch screen**: tap the bolt icon to refresh every port every 5 s.
+- **CLI**: `python optics.py lhe-1505gm-m1 --watch xe-0/0/4`
+
+Requirements: set `SNMP_COMMUNITY` in `.env`, and the API server must be able to reach the switches on UDP 161
+(the same path LibreNMS uses; allow the new server's IP in the switches' SNMP client list). It only sends read-only GETs.
+New files: `snmp.py` (no packages needed). Endpoint: `GET /api/devices/{id}/live?port=xe-0/0/4`.
